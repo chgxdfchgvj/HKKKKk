@@ -1,7 +1,9 @@
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import threading
+import multiprocessing
 import os
+import sys
 import time
 import random
 import glob
@@ -26,6 +28,12 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.keys import Keys
 
+# 防止 PyInstaller -w (无黑框模式) 打包后因 stdout/stderr 为 None 导致第三方库写入报错
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
 PROXY_LIST = [
     "不使用代理",
     "192.168.1.216:25378",
@@ -34,12 +42,33 @@ PROXY_LIST = [
 ]
 
 
+def get_base_dir():
+    """获取脚本或打包成 exe 后的程序所在根目录"""
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def find_local_driver(base_dir):
+    """优先在程序根目录及 chrom / chrome 文件夹内查找本地 chromedriver.exe"""
+    candidate_paths = [
+        os.path.join(base_dir, "chromedriver.exe"),
+        os.path.join(base_dir, "chrom", "chromedriver.exe"),
+        os.path.join(base_dir, "chrome", "chromedriver.exe"),
+    ]
+    for p in candidate_paths:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
 class TaxInvoiceScraperApp:
     def __init__(self, root):
         self.root = root
         self.root.title("发票查验自动化助手 (高级配置版)")
         self.root.geometry("620x490")
 
+        self.base_dir = get_base_dir()
         self.input_folder = tk.StringVar()
         self.save_folder = tk.StringVar()
         self.selected_proxy = tk.StringVar(value=PROXY_LIST[0])
@@ -106,7 +135,7 @@ class TaxInvoiceScraperApp:
         self.root.update_idletasks()
 
         try:
-            log_file_path = os.path.join(os.getcwd(), "app_run_log.txt")
+            log_file_path = os.path.join(self.base_dir, "app_run_log.txt")
             with open(log_file_path, "a", encoding="utf-8") as f:
                 f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}\n")
         except Exception:
@@ -143,14 +172,14 @@ class TaxInvoiceScraperApp:
             messagebox.showwarning("提示", "请先选择读取文件夹！")
             return
 
-        self.res_dir = self.save_folder.get()
+        self.res_dir = os.path.abspath(self.save_folder.get()) if self.save_folder.get() else ""
         if not self.res_dir:
             messagebox.showwarning("提示", "请先选择保存目录！")
             return
 
         pdf_files = glob.glob(os.path.join(folder, "*.pdf"))
         pdf_files_upper = glob.glob(os.path.join(folder, "*.PDF"))
-        target_files = list(set(pdf_files + pdf_files_upper))
+        target_files = sorted(list(set(pdf_files + pdf_files_upper)))
 
         if not target_files:
             messagebox.showwarning("提示", "所选读取文件夹中没有找到 PDF 文件！")
@@ -162,7 +191,7 @@ class TaxInvoiceScraperApp:
 
         self.log(f"总计找到 {len(target_files)} 个 PDF 文件，准备核对断点状态...")
 
-        self.img_dir = os.path.join(os.getcwd(), "img")
+        self.img_dir = os.path.join(self.base_dir, "img")
         os.makedirs(self.img_dir, exist_ok=True)
         os.makedirs(self.res_dir, exist_ok=True)
 
@@ -174,7 +203,7 @@ class TaxInvoiceScraperApp:
         if self.driver:
             try:
                 self.driver.quit()
-            except:
+            except Exception:
                 pass
             self.driver = None
         self.btn_start.config(state=tk.NORMAL)
@@ -192,7 +221,7 @@ class TaxInvoiceScraperApp:
         self.captcha_click_count += 1
         if self.captcha_click_count >= 15:
             self.log("⚠ 【稳定模式保护】获取/点击验证码已达 15 次，主动休眠 30 秒防拦截...")
-            for i in range(30):
+            for _ in range(30):
                 if not self.is_running:
                     return
                 time.sleep(1)
@@ -212,45 +241,64 @@ class TaxInvoiceScraperApp:
         options.add_argument('--disable-dev-shm-usage')
         options.add_argument('--ignore-certificate-errors')
         options.add_argument('--ignore-ssl-errors')
+        options.add_argument('--kiosk-printing')
 
         is_landscape = True if "横向" in self.orientation_mode.get() else False
 
-        appState = {
+        app_state = {
             "recentDestinations": [{"id": "Save as PDF", "origin": "local", "account": ""}],
             "selectedDestinationId": "Save as PDF",
             "version": 2,
             "isLandscapeEnabled": is_landscape,
+            "marginsType": 0,
+            "isHeaderFooterEnabled": True,
             "isCssBackgroundEnabled": True
         }
         prefs = {
-            'printing.print_preview_sticky_settings.appState': json.dumps(appState),
-            'savefile.default_directory': self.res_dir
+            'printing.print_preview_sticky_settings.appState': json.dumps(app_state),
+            'savefile.default_directory': self.res_dir,
+            'download.default_directory': self.res_dir
         }
         options.add_experimental_option('prefs', prefs)
-        options.add_argument('--kiosk-printing')
 
-        profile_path = os.path.abspath(os.path.join(os.getcwd(), "chrome_profile"))
+        # 启动前将最新的保存路径与横纵向配置同步写入 chrome_profile/Default/Preferences
+        profile_path = os.path.join(self.base_dir, "chrome_profile")
+        default_dir = os.path.join(profile_path, "Default")
+        os.makedirs(default_dir, exist_ok=True)
+        pref_file = os.path.join(default_dir, "Preferences")
+
+        p_data = {}
+        if os.path.exists(pref_file):
+            try:
+                with open(pref_file, "r", encoding="utf-8") as f:
+                    p_data = json.load(f)
+            except Exception:
+                p_data = {}
+
+        try:
+            p_data.setdefault("printing", {}).setdefault("print_preview_sticky_settings", {})[
+                "appState"] = prefs['printing.print_preview_sticky_settings.appState']
+            p_data.setdefault("savefile", {})["default_directory"] = self.res_dir
+            p_data.setdefault("download", {})["default_directory"] = self.res_dir
+            with open(pref_file, "w", encoding="utf-8") as f:
+                json.dump(p_data, f, ensure_ascii=False)
+        except Exception:
+            pass
+
         options.add_argument(f"--user-data-dir={profile_path}")
 
         try:
-            import sys
-            if getattr(sys, 'frozen', False):
-                base_path = os.path.dirname(sys.executable)
-            else:
-                base_path = os.getcwd()
-
-            driver_path = os.path.join(base_path, "chromedriver.exe")
-
-            if os.path.exists(driver_path):
-                self.log(f"🔍 检测到本地根目录有驱动，优先使用本地驱动...")
+            driver_path = find_local_driver(self.base_dir)
+            if driver_path:
+                self.log(f"🔍 检测到本地驱动，优先使用: {driver_path}")
                 self.driver = uc.Chrome(options=options, driver_executable_path=driver_path)
             else:
-                self.log(f"🌐 未检测到本地驱动，交由程序自动联网匹配当前 Chrome 版本...")
+                self.log("🌐 未检测到本地驱动，交由程序自动联网匹配当前 Chrome 版本...")
                 self.driver = uc.Chrome(options=options)
 
             self.driver.set_page_load_timeout(30)
             self.driver.maximize_window()
-            self.log("浏览器启动成功！(纯净静默后台版已就绪)")
+            self.log(f"浏览器启动成功！(静默保存目录已就绪 | 方向: {self.orientation_mode.get()})")
             return True
         except Exception as e:
             self.log(f"浏览器启动失败: {str(e)}")
@@ -275,8 +323,10 @@ class TaxInvoiceScraperApp:
             return False
 
     def process_color_mask(self, img_path, color):
+        """兼容 exe 放置在中文路径下的颜色掩码提取"""
         try:
-            cv_img = cv2.imread(img_path)
+            raw_bytes = np.fromfile(img_path, dtype=np.uint8)
+            cv_img = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
             if cv_img is None:
                 raise ValueError("图片加载失败")
 
@@ -302,7 +352,10 @@ class TaxInvoiceScraperApp:
 
             final_processed = cv2.bitwise_not(mask)
             processed_path = os.path.join(self.img_dir, f"yzm_processed_{color}.png")
-            cv2.imwrite(processed_path, final_processed)
+            ok, encoded_buf = cv2.imencode(".png", final_processed)
+            if not ok:
+                raise ValueError("颜色掩码图像编码失败")
+            encoded_buf.tofile(processed_path)
             return processed_path
         except Exception as e:
             self.log(f"颜色处理失败: {e}")
@@ -319,23 +372,51 @@ class TaxInvoiceScraperApp:
             return ""
 
     def extract_invoice_info(self, file_path):
-        """从 PDF 文件名和内容中提取发票号码、开票日期(YYYYMMDD)、价税合计"""
-        invoice_no = os.path.splitext(os.path.basename(file_path))[0]
+        """同步增强版解析：从 PDF 内容与文件名中提取发票号码、开票日期(YYYYMMDD)、价税合计"""
+        raw_name = os.path.splitext(os.path.basename(file_path))[0]
         try:
             with pdfplumber.open(file_path) as pdf:
-                text = "\n".join(page.extract_text() or "" for page in pdf.pages)
+                raw_text = "\n".join(page.extract_text() or "" for page in pdf.pages)
 
-            # 提取开票日期并转换为 20261209 格式
-            date_match = re.search(r"开票日期[:：]\s*(\d{4})年(\d{2})月(\d{2})日", text)
-            if not date_match:
-                return None
-            invoice_date = f"{date_match.group(1)}{date_match.group(2)}{date_match.group(3)}"
+            clean_text = re.sub(r"[ \t]+", "", raw_text)
 
-            # 提取价税合计小写金额
-            total_match = re.search(r"[（(]小写[）)]\s*[¥￥]?\s*([\d,]+\.\d{2})", text)
-            if not total_match:
+            # 1. 提取发票号码（优先正文匹配，兜底从文件名提取纯数字，自动过滤 " (1)" 等后缀）
+            no_match = re.search(r"发\s*票\s*号\s*码[:：]?\s*(\d{8,20})", clean_text)
+            if no_match:
+                invoice_no = no_match.group(1)
+            else:
+                fn_match = re.search(r"(\d{8,20})", raw_name)
+                invoice_no = fn_match.group(1) if fn_match else raw_name
+
+            # 2. 提取开票日期（优先带“开票日期”标签，兜底匹配模板分离后的独立日期）
+            date_match = (
+                re.search(r"开\s*票\s*日\s*期[:：]?\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", clean_text)
+                or re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", clean_text)
+            )
+            invoice_date = (
+                f"{date_match.group(1)}{int(date_match.group(2)):02d}{int(date_match.group(3)):02d}"
+                if date_match else None
+            )
+
+            # 3. 提取价税合计（兼容正常同行、底板图层分离后的大写紧跟金额、以及取带货币符号最大金额兜底）
+            total_amount = None
+            m_label = re.search(r"[（(]小\s*写[）)]\s*[¥￥]?\s*(-?[\d,]+\.\d{2})", clean_text)
+            m_upper = re.search(r"[零壹贰貳叁參肆伍陆陸柒捌玖拾佰仟万亿圆元角分整正]{2,}[¥￥]\s*(-?[\d,]+\.\d{2})", clean_text)
+            if m_label:
+                total_amount = m_label.group(1).replace(",", "")
+            elif m_upper:
+                total_amount = m_upper.group(1).replace(",", "")
+            else:
+                yen_amounts = re.findall(r"[¥￥]\s*(-?[\d,]+\.\d{2})", clean_text)
+                if yen_amounts:
+                    best = max(yen_amounts, key=lambda a: abs(float(a.replace(",", ""))))
+                    total_amount = best.replace(",", "")
+
+            if not (invoice_no and invoice_date and total_amount):
+                self.log(
+                    f"⚠️ 字段提取不全 ({os.path.basename(file_path)}) -> 号码:{invoice_no} | 日期:{invoice_date} | 金额:{total_amount}"
+                )
                 return None
-            total_amount = total_match.group(1).replace(",", "")
 
             return invoice_no, invoice_date, total_amount
         except Exception as e:
@@ -354,31 +435,28 @@ class TaxInvoiceScraperApp:
     def _close_calendar_panel(self):
         """模拟真实鼠标点击页面空白处，触发前端框架关闭日历面板"""
         self.driver.execute_script("""
-            var evtDown = new MouseEvent('mousedown', {bubbles: true, cancelable: true, view: window});
-            var evtUp = new MouseEvent('mouseup', {bubbles: true, cancelable: true, view: window});
-            var evtClick = new MouseEvent('click', {bubbles: true, cancelable: true, view: window});
-            document.body.dispatchEvent(evtDown);
-            document.body.dispatchEvent(evtUp);
-            document.body.dispatchEvent(evtClick);
+            ['mousedown', 'mouseup', 'click'].forEach(function(t) {
+                document.body.dispatchEvent(new MouseEvent(t, {bubbles: true, cancelable: true, view: window}));
+            });
         """)
 
     def fill_invoice_form(self, wait, invoice_no, invoice_date, total_amount):
         """将提取的发票信息直接填入网页表单"""
-        # 1. 填写发票号码（直接整段输入）
+        # 1. 填写发票号码
         fphm_input = wait.until(EC.presence_of_element_located((
             By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[2]/div[2]/div/div[1]/div/input'
         )))
         self._clear_and_type(fphm_input, invoice_no)
         self.simulate_human_delay(0.2, 0.4)
 
-        # 2. 填写开票日期 (格式如 20261209)
+        # 2. 填写开票日期
         kprq_input = wait.until(EC.presence_of_element_located((
             By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[3]/div[2]/div/div[1]/div/div/div/input'
         )))
         self._clear_and_type(kprq_input, invoice_date)
-        kprq_input.send_keys(Keys.ENTER)  # 回车确认日期
+        kprq_input.send_keys(Keys.ENTER)
         time.sleep(0.2)
-        self._close_calendar_panel()      # 模拟点击空白处收起日历面板
+        self._close_calendar_panel()
         self.simulate_human_delay(0.3, 0.5)
 
         # 3. 填写价税合计
@@ -409,7 +487,6 @@ class TaxInvoiceScraperApp:
 
             if not pending_files:
                 self.log("🎉 当前文件夹内所有发票均已处理完毕，无需重复执行！")
-                self.stop_task()
                 return
 
             self.log(f"过滤完成，即将开始处理剩余的 {len(pending_files)} 个文件。")
@@ -464,8 +541,9 @@ class TaxInvoiceScraperApp:
 
                                 if "1分钟" in early_msg or "频繁" in early_msg:
                                     self.log(f"🕒 填表阶段触发风控: '{early_msg}'，静默等待 62 秒...")
-                                    for i in range(62):
-                                        if not self.is_running: break
+                                    for _ in range(62):
+                                        if not self.is_running:
+                                            break
                                         time.sleep(1)
                                     self.driver.execute_script("arguments[0].click();", early_popups[0])
 
@@ -493,9 +571,11 @@ class TaxInvoiceScraperApp:
                     # ================== 3. 验证码与查验循环 ==================
                     max_retries = 15
                     for attempt in range(max_retries):
-                        if not self.is_running: break
+                        if not self.is_running:
+                            break
                         self.check_stable_mode_limit()
-                        if attempt > 0: self.log(f"第 {attempt + 1} 次验证码尝试...")
+                        if attempt > 0:
+                            self.log(f"第 {attempt + 1} 次验证码尝试...")
 
                         try:
                             time.sleep(0.5)
@@ -507,7 +587,8 @@ class TaxInvoiceScraperApp:
                                 if "1分钟" in retry_msg or "频繁" in retry_msg:
                                     self.log(f"🕒 刷新验证码触发风控: '{retry_msg}'，静默等待 62 秒...")
                                     for _ in range(62):
-                                        if not self.is_running: break
+                                        if not self.is_running:
+                                            break
                                         time.sleep(1)
                                     self.driver.execute_script("arguments[0].click();", retry_popups[0])
                                     self.log("✅ 62秒等待结束，已点掉频繁弹窗，继续获取验证码...")
@@ -519,13 +600,17 @@ class TaxInvoiceScraperApp:
                         except Exception:
                             pass
 
-                        yzm_img_element = wait.until(EC.visibility_of_element_located((By.XPATH,
-                                                                                       '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[6]/div/div/div/a/img')))
-                        yzminfo_element = wait.until(EC.presence_of_element_located((By.XPATH,
-                                                                                     '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[5]/div[2]/div/div[2]')))
+                        yzm_img_element = wait.until(EC.visibility_of_element_located((
+                            By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[6]/div/div/div/a/img'
+                        )))
+                        yzminfo_element = wait.until(EC.presence_of_element_located((
+                            By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[5]/div[2]/div/div[2]'
+                        )))
 
                         self.simulate_human_delay(1.5, 2.5)
                         hint_text = yzminfo_element.text.strip()
+                        if not hint_text:
+                            hint_text = (yzminfo_element.get_attribute("textContent") or "").strip()
                         self.log(f"检测到提示文字: {hint_text}")
 
                         main_captcha_path = os.path.join(self.img_dir, "yzm_img.png")
@@ -548,8 +633,9 @@ class TaxInvoiceScraperApp:
                             self.log(f"➡ 识别结果: {ocr_result}")
 
                             if ocr_result:
-                                yzm_input = self.driver.find_element(By.XPATH,
-                                                                     '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[5]/div[2]/div/div[1]/div/input')
+                                yzm_input = self.driver.find_element(
+                                    By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[5]/div[2]/div/div[1]/div/input'
+                                )
                                 yzm_input.click()
                                 time.sleep(0.1)
                                 yzm_input.send_keys(Keys.CONTROL, 'a')
@@ -567,23 +653,26 @@ class TaxInvoiceScraperApp:
                                 self.driver.execute_script("arguments[0].click();", yzm_img_element)
                                 self.simulate_human_delay(2.0, 3.0)
                                 continue
+                        else:
+                            self.log("❌ 验证码截图失败，刷新重试...")
+                            self.driver.execute_script("arguments[0].click();", yzm_img_element)
+                            self.simulate_human_delay(2.0, 3.0)
+                            continue
 
                         self.simulate_human_delay(0.5, 1.0)
-                        checkfp_btn = self.driver.find_element(By.XPATH,
-                                                               '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[7]/div/div/button[1]/span')
+                        checkfp_btn = self.driver.find_element(
+                            By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[7]/div/div/button[1]/span'
+                        )
 
                         self.driver.execute_script("arguments[0].click();", checkfp_btn)
                         self.log("已点击查验，等待网页响应...")
 
                         # ================== 4. 侦听响应结果 ==================
                         def _check_response_ready(d):
-                            # 1. 查验成功：打印按钮已显示
                             if any(el.is_displayed() for el in d.find_elements(By.XPATH, '//*[@id="print-btn"]')):
                                 return True
-                            # 2. 通用弹窗已显示
                             if any(el.is_displayed() for el in d.find_elements(By.XPATH, '//*[@id="popup_ok"]')):
                                 return True
-                            # 3. 顶部错误提示气泡已显示且包含文字（过滤掉隐藏的日历面板）
                             for xp in ['/html/body/div[6]/div', '/html/body/div[7]/div', '/html/body/div[8]/div']:
                                 for el in d.find_elements(By.XPATH, xp):
                                     if el.is_displayed() and any(
@@ -593,13 +682,14 @@ class TaxInvoiceScraperApp:
 
                         try:
                             WebDriverWait(self.driver, 15).until(_check_response_ready)
-                        except:
+                        except Exception:
                             self.log("等待响应超时或未检测到明确状态，继续执行...")
 
-                        # 优先抓取 div[7] 弹窗，作为防线依次检查 6 和 8
-                        new_error_popups = (self.driver.find_elements(By.XPATH, '/html/body/div[7]/div') or
-                                            self.driver.find_elements(By.XPATH, '/html/body/div[8]/div') or
-                                            self.driver.find_elements(By.XPATH, '/html/body/div[6]/div'))
+                        new_error_popups = (
+                            self.driver.find_elements(By.XPATH, '/html/body/div[7]/div')
+                            or self.driver.find_elements(By.XPATH, '/html/body/div[8]/div')
+                            or self.driver.find_elements(By.XPATH, '/html/body/div[6]/div')
+                        )
 
                         if new_error_popups and new_error_popups[0].is_displayed():
                             msg = new_error_popups[0].text.strip()
@@ -607,8 +697,9 @@ class TaxInvoiceScraperApp:
                                 self.log(f"⚠ 捕获到顶部红色弹窗提示: {msg}")
                                 self.log("验证码识别失败，正在点击图片刷新重试...")
                                 try:
-                                    yzm_img_element = self.driver.find_element(By.XPATH,
-                                                                               '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[6]/div/div/div/a/img')
+                                    yzm_img_element = self.driver.find_element(
+                                        By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[6]/div/div/div/a/img'
+                                    )
                                     self.driver.execute_script("arguments[0].click();", yzm_img_element)
                                     self.simulate_human_delay(2.0, 3.0)
                                 except Exception as e:
@@ -625,7 +716,8 @@ class TaxInvoiceScraperApp:
                             if "1分钟后再试" in msg or "频繁" in msg:
                                 self.log("🕒 拦截到【频繁请求】限制弹窗，后台静默等待 62 秒...")
                                 for _ in range(62):
-                                    if not self.is_running: break
+                                    if not self.is_running:
+                                        break
                                     time.sleep(1)
                                 self.driver.execute_script("arguments[0].click();", popups[0])
                                 self.log("✅ 62秒等待结束，已点击确定，继续操作...")
@@ -638,11 +730,12 @@ class TaxInvoiceScraperApp:
                             if "验证码" in msg:
                                 self.log("验证码识别失败，正在点击图片刷新重试...")
                                 try:
-                                    yzm_img_element = self.driver.find_element(By.XPATH,
-                                                                               '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[6]/div/div/div/a/img')
+                                    yzm_img_element = self.driver.find_element(
+                                        By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[6]/div/div/div/a/img'
+                                    )
                                     self.driver.execute_script("arguments[0].click();", yzm_img_element)
                                     self.simulate_human_delay(2.0, 3.0)
-                                except:
+                                except Exception:
                                     pass
                                 continue
                             else:
@@ -657,7 +750,7 @@ class TaxInvoiceScraperApp:
                                     self.log(f"重新填表时发生错误: {e}")
                                 continue
 
-                        # ================== 5. 处理查验成功并打印 ==================
+                        # ================== 5. 处理查验成功并打印保存 ==================
                         print_btns = self.driver.find_elements(By.XPATH, '//*[@id="print-btn"]')
                         if print_btns:
                             self.log("✅ 查验成功！已找到打印按钮，准备触发原生静默打印保存...")
@@ -671,11 +764,12 @@ class TaxInvoiceScraperApp:
                         else:
                             self.log("⚠ 未获取到查验结果 (可能是验证码识别错误)，自动刷新验证码重试...")
                             try:
-                                yzm_img_element = self.driver.find_element(By.XPATH,
-                                                                           '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[6]/div/div/div/a/img')
+                                yzm_img_element = self.driver.find_element(
+                                    By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[6]/div/div/div/a/img'
+                                )
                                 self.driver.execute_script("arguments[0].click();", yzm_img_element)
                                 self.simulate_human_delay(2.0, 3.0)
-                            except:
+                            except Exception:
                                 pass
                             continue
 
@@ -686,7 +780,8 @@ class TaxInvoiceScraperApp:
                     if retry_count < 3:
                         self.log(f"➡ 强制休眠 30 秒防封，随后将该文件移至队列尾部 (当前重试 {retry_count + 1}/3)...")
                         for _ in range(30):
-                            if not self.is_running: break
+                            if not self.is_running:
+                                break
                             time.sleep(1)
                         queue.append((file_path, retry_count + 1))
                     else:
@@ -711,21 +806,94 @@ class TaxInvoiceScraperApp:
         css_orientation = "landscape" if "横向" in self.orientation_mode.get() else "portrait"
 
         try:
-            self.driver.execute_script(f"""
-                var style = document.createElement('style');
-                style.innerHTML = '@media print {{ @page {{ size: {css_orientation} !important; }} * {{ -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }} }}';
-                document.head.appendChild(style);
-            """)
+            # 同步向国税网点击打印后动态生成的打印 iframe (Document) 注入纸张方向与居中防裁切样式
+            self.driver.execute_script("""
+                (function(orient) {
+                    var cssText = '@media print { ' +
+                        '@page { size: A4 ' + orient + ' !important; } ' +
+                        'body { margin: 6px !important; padding: 0 !important; } ' +
+                        'body > div { margin-left: auto !important; margin-right: auto !important; padding-left: 0 !important; padding-right: 0 !important; } ' +
+                        '* { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } ' +
+                    '}';
+
+                    function injectDoc(doc) {
+                        try {
+                            if (!doc) return;
+                            var target = doc.head || doc.documentElement || doc.body;
+                            if (!target) return;
+                            var old = doc.getElementById('__custom_print_fix_style__');
+                            if (old && old.parentNode) old.parentNode.removeChild(old);
+                            var st = doc.createElement('style');
+                            st.id = '__custom_print_fix_style__';
+                            st.type = 'text/css';
+                            st.appendChild(doc.createTextNode(cssText));
+                            target.appendChild(st);
+                        } catch (e) {}
+                    }
+
+                    function hookWin(win) {
+                        try {
+                            if (!win) return;
+                            if (win.document) injectDoc(win.document);
+                            win.addEventListener('beforeprint', function() {
+                                injectDoc(win.document);
+                            }, true);
+                        } catch (e) {}
+                    }
+
+                    window.__hookPrintWindow = hookWin;
+                    window.__hookPrintIframe = function(iframe) {
+                        try {
+                            if (iframe.contentWindow) hookWin(iframe.contentWindow);
+                            iframe.addEventListener('load', function() {
+                                try { hookWin(this.contentWindow); } catch (e) {}
+                            });
+                        } catch (e) {}
+                    };
+
+                    hookWin(window);
+                    var frames = document.querySelectorAll('iframe');
+                    for (var i = 0; i < frames.length; i++) {
+                        window.__hookPrintIframe(frames[i]);
+                    }
+
+                    if (!window.__origAppendChildHooked) {
+                        window.__origAppendChildHooked = true;
+                        var origAppend = Node.prototype.appendChild;
+                        Node.prototype.appendChild = function(child) {
+                            var res = origAppend.apply(this, arguments);
+                            try {
+                                if (child && child.tagName === 'IFRAME' && window.__hookPrintIframe) {
+                                    window.__hookPrintIframe(child);
+                                }
+                            } catch (e) {}
+                            return res;
+                        };
+                    }
+
+                    if (!window.__origWindowOpenHooked) {
+                        window.__origWindowOpenHooked = true;
+                        var origOpen = window.open;
+                        window.open = function() {
+                            var win = origOpen.apply(this, arguments);
+                            try {
+                                if (win && window.__hookPrintWindow) window.__hookPrintWindow(win);
+                            } catch (e) {}
+                            return win;
+                        };
+                    }
+                })(arguments[0]);
+            """, css_orientation)
             self.log("等待发票组件(印章/底纹)渲染...")
             time.sleep(2.0)
             self.driver.execute_script("arguments[0].click();", print_btn_element)
-        except Exception as e:
-            self.log(f"⚠ 触发打印时断开连接(Chrome静默打印常见现象)，不影响后台下载，尝试继续侦听...")
+        except Exception:
+            self.log("⚠ 触发打印时断开连接(Chrome静默打印常见现象)，不影响后台下载，尝试继续侦听...")
 
         self.log("正在后台静默下载并更名...")
 
         success_flag = False
-        for i in range(20):
+        for _ in range(20):
             time.sleep(1)
             files_after = set(os.listdir(self.res_dir))
             new_files = files_after - files_before
@@ -733,11 +901,13 @@ class TaxInvoiceScraperApp:
             if new_files:
                 for nf in new_files:
                     if nf.lower().endswith(".pdf"):
-                        if nf != new_filename:
-                            old_path = os.path.join(self.res_dir, nf)
-                            rename_success = False
+                        old_path = os.path.join(self.res_dir, nf)
+                        if not os.path.exists(old_path) or os.path.getsize(old_path) == 0:
+                            continue
 
-                            for attempt in range(10):
+                        if nf != new_filename:
+                            rename_success = False
+                            for _ in range(10):
                                 try:
                                     os.rename(old_path, save_path)
                                     self.log(f"✅ 检测到新文件并成功更名: {new_filename}")
@@ -749,12 +919,15 @@ class TaxInvoiceScraperApp:
                                     self.log(f"❌ 更名过程中发生其他错误: {e}")
                                     break
 
-                            if not rename_success:
+                            if rename_success:
+                                success_flag = True
+                                break
+                            else:
                                 self.log(f"❌ 经过多次尝试，更名依然失败: {nf}")
                         else:
                             self.log(f"✅ 文件已按正确名称保存: {nf}")
-                        success_flag = True
-                        break
+                            success_flag = True
+                            break
             if success_flag:
                 break
 
@@ -777,6 +950,7 @@ class TaxInvoiceScraperApp:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     root = tk.Tk()
     app = TaxInvoiceScraperApp(root)
     root.mainloop()
