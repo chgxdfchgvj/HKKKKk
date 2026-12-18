@@ -6,6 +6,8 @@ import time
 import random
 import glob
 import json
+import re
+import pdfplumber
 
 # 导入截图处理需要的库
 from PIL import Image
@@ -122,7 +124,7 @@ class TaxInvoiceScraperApp:
         self.log("ddddocr 模型加载完成！")
 
     def choose_folder(self):
-        folder = filedialog.askdirectory(title="选择包含发票 PDF 或 XML 的文件夹")
+        folder = filedialog.askdirectory(title="选择包含发票 PDF 的文件夹")
         if folder:
             self.input_folder.set(folder)
 
@@ -147,20 +149,18 @@ class TaxInvoiceScraperApp:
             return
 
         pdf_files = glob.glob(os.path.join(folder, "*.pdf"))
-        xml_files = glob.glob(os.path.join(folder, "*.xml"))
         pdf_files_upper = glob.glob(os.path.join(folder, "*.PDF"))
-        xml_files_upper = glob.glob(os.path.join(folder, "*.XML"))
-        target_files = list(set(pdf_files + xml_files + pdf_files_upper + xml_files_upper))
+        target_files = list(set(pdf_files + pdf_files_upper))
 
         if not target_files:
-            messagebox.showwarning("提示", "所选读取文件夹中没有找到 PDF 或 XML 文件！")
+            messagebox.showwarning("提示", "所选读取文件夹中没有找到 PDF 文件！")
             return
 
         self.is_running = True
         self.btn_start.config(state=tk.DISABLED)
         self.btn_stop.config(state=tk.NORMAL)
 
-        self.log(f"总计找到 {len(target_files)} 个文件，准备核对断点状态...")
+        self.log(f"总计找到 {len(target_files)} 个 PDF 文件，准备核对断点状态...")
 
         self.img_dir = os.path.join(os.getcwd(), "img")
         os.makedirs(self.img_dir, exist_ok=True)
@@ -318,6 +318,79 @@ class TaxInvoiceScraperApp:
             self.log(f"OCR识别错误: {e}")
             return ""
 
+    def extract_invoice_info(self, file_path):
+        """从 PDF 文件名和内容中提取发票号码、开票日期(YYYYMMDD)、价税合计"""
+        invoice_no = os.path.splitext(os.path.basename(file_path))[0]
+        try:
+            with pdfplumber.open(file_path) as pdf:
+                text = "\n".join(page.extract_text() or "" for page in pdf.pages)
+
+            # 提取开票日期并转换为 20261209 格式
+            date_match = re.search(r"开票日期[:：]\s*(\d{4})年(\d{2})月(\d{2})日", text)
+            if not date_match:
+                return None
+            invoice_date = f"{date_match.group(1)}{date_match.group(2)}{date_match.group(3)}"
+
+            # 提取价税合计小写金额
+            total_match = re.search(r"[（(]小写[）)]\s*[¥￥]?\s*([\d,]+\.\d{2})", text)
+            if not total_match:
+                return None
+            total_amount = total_match.group(1).replace(",", "")
+
+            return invoice_no, invoice_date, total_amount
+        except Exception as e:
+            self.log(f"❌ 解析 PDF 失败 ({os.path.basename(file_path)}): {e}")
+            return None
+
+    def _clear_and_type(self, element, text):
+        """清空并直接整段填入文本（类似粘贴效果，不逐字输入）"""
+        self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
+        self.driver.execute_script("arguments[0].focus();", element)
+        self.driver.execute_script("arguments[0].click();", element)
+        element.send_keys(Keys.CONTROL, 'a')
+        element.send_keys(Keys.BACKSPACE)
+        element.send_keys(text)
+
+    def _close_calendar_panel(self):
+        """模拟真实鼠标点击页面空白处，触发前端框架关闭日历面板"""
+        self.driver.execute_script("""
+            var evtDown = new MouseEvent('mousedown', {bubbles: true, cancelable: true, view: window});
+            var evtUp = new MouseEvent('mouseup', {bubbles: true, cancelable: true, view: window});
+            var evtClick = new MouseEvent('click', {bubbles: true, cancelable: true, view: window});
+            document.body.dispatchEvent(evtDown);
+            document.body.dispatchEvent(evtUp);
+            document.body.dispatchEvent(evtClick);
+        """)
+
+    def fill_invoice_form(self, wait, invoice_no, invoice_date, total_amount):
+        """将提取的发票信息直接填入网页表单"""
+        # 1. 填写发票号码（直接整段输入）
+        fphm_input = wait.until(EC.presence_of_element_located((
+            By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[2]/div[2]/div/div[1]/div/input'
+        )))
+        self._clear_and_type(fphm_input, invoice_no)
+        self.simulate_human_delay(0.2, 0.4)
+
+        # 2. 填写开票日期 (格式如 20261209)
+        kprq_input = wait.until(EC.presence_of_element_located((
+            By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[3]/div[2]/div/div[1]/div/div/div/input'
+        )))
+        self._clear_and_type(kprq_input, invoice_date)
+        kprq_input.send_keys(Keys.ENTER)  # 回车确认日期
+        time.sleep(0.2)
+        self._close_calendar_panel()      # 模拟点击空白处收起日历面板
+        self.simulate_human_delay(0.3, 0.5)
+
+        # 3. 填写价税合计
+        jshj_input = wait.until(EC.presence_of_element_located((
+            By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[3]/form/div[4]/div[2]/div/div[1]/div/input'
+        )))
+        self._clear_and_type(jshj_input, total_amount)
+        self.driver.execute_script("arguments[0].blur();", jshj_input)
+        self.simulate_human_delay(0.4, 0.8)
+
+        self.log(f"✅ 表单填写完成 -> 号码:{invoice_no} | 日期:{invoice_date} | 金额:{total_amount}")
+
     def run_automation(self, target_files):
         try:
             self.log("正在扫描保存目录，智能跳过已处理的文件...")
@@ -361,63 +434,26 @@ class TaxInvoiceScraperApp:
                     self.log(
                         f"--- 正在处理第 {task_index} 次任务 (剩余 {len(queue)}): {os.path.basename(file_path)} ---")
 
-                    # ================== 1. 初始化访问与上传 ==================
+                    # ================== 1. 本地解析并直接填表 ==================
+                    if not file_path.lower().endswith(".pdf"):
+                        self.log(f"⚠️ 非 PDF 文件，跳过: {os.path.basename(file_path)}")
+                        continue
+
+                    parsed_info = self.extract_invoice_info(file_path)
+                    if not parsed_info:
+                        self.log(f"❌ 无法从 PDF 中提取完整信息（可能是扫描件或格式不符），跳过: {os.path.basename(file_path)}")
+                        continue
+
+                    invoice_no, invoice_date, total_amount = parsed_info
+
                     self.driver.get("https://inv-veri.chinatax.gov.cn/fpcygzfw/national-invoice-check")
                     self.simulate_human_delay(2.0, 4.0)
-                    file_cy_btn = wait.until(EC.element_to_be_clickable(
-                        (By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[2]/button[2]')))
-                    ActionChains(self.driver).move_to_element(file_cy_btn).pause(
-                        random.uniform(0.5, 1.2)).click().perform()
-                    self.simulate_human_delay(0.8, 1.5)
-                    try:
-                        try:
-                            file_input = self.driver.find_element(By.XPATH,
-                                                                  '/html/body/div[6]/div[2]/div/div/div[2]/div[1]/div/div/div[1]/div')
-                            if file_input.tag_name != 'input':
-                                file_input = file_input.find_element(By.XPATH, './/input[@type="file"]')
-                        except:
-                            file_input = self.driver.find_element(By.XPATH, '//input[@type="file"]')
-                        file_input.send_keys(file_path)
-                    except Exception as e:
-                        self.log(f"上传文件失败: {e}")
-                        continue
 
-                    self.log("文件路径已输入，正在等待系统解析 (最长30秒)...")
-                    try:
-                        # 0.2秒高频轮询，动态捕获包含“成功”的气泡
-                        WebDriverWait(self.driver, 30, poll_frequency=0.2).until(
-                            lambda d: any(
-                                "成功" in p.text for p in (
-                                        d.find_elements(By.XPATH, '/html/body/div[6]/div') +
-                                        d.find_elements(By.XPATH, '/html/body/div[7]/div') +
-                                        d.find_elements(By.XPATH, '/html/body/div[8]/div')
-                                ) if p.is_displayed()
-                            )
-                        )
-                        self.log("✅ 瞬间捕获到导入成功弹窗！准备点击确认...")
-                        time.sleep(0.5)  # 稍微等待半秒让前端按钮状态刷新
-                    except Exception:
-                        self.log("❌ 30秒超时未检测到导入成功提示，判断为导入失败，触发重试...")
-                        continue
-
-                    try:
-                        import_btns_elem = WebDriverWait(self.driver, 10).until(
-                            lambda d: (d.find_elements(By.XPATH,
-                                                       '/html/body/div[7]/div[2]/div/div/div[3]/div/button[2]/span') or
-                                       d.find_elements(By.XPATH,
-                                                       '/html/body/div[7]/div[2]/div/div/div[3]/div/button[2]') or
-                                       d.find_elements(By.XPATH, '//button[span[contains(text(), "导入")]]'))
-                        )
-                        self.driver.execute_script("arguments[0].click();", import_btns_elem[0])
-                        self.log("✅ 成功点击导入按钮！")
-                    except Exception as e:
-                        self.log(f"❌ 等待导入按钮超时: {e}")
-                        continue
-
+                    self.fill_invoice_form(wait, invoice_no, invoice_date, total_amount)
                     self.log("等待验证码生成或校验弹窗...")
                     self.simulate_human_delay(0.8, 1.5)
 
-                    # ================== 2. 导入异常侦听 ==================
+                    # ================== 2. 填表后异常侦听 ==================
                     skip_current_file = False
                     try:
                         for _ in range(4):
@@ -427,7 +463,7 @@ class TaxInvoiceScraperApp:
                                 early_msg = early_msg_elem[0].text if early_msg_elem else "未知异常"
 
                                 if "1分钟" in early_msg or "频繁" in early_msg:
-                                    self.log(f"🕒 导入阶段触发风控: '{early_msg}'，静默等待 62 秒...")
+                                    self.log(f"🕒 填表阶段触发风控: '{early_msg}'，静默等待 62 秒...")
                                     for i in range(62):
                                         if not self.is_running: break
                                         time.sleep(1)
@@ -442,7 +478,7 @@ class TaxInvoiceScraperApp:
                                     skip_current_file = True
                                     break
                                 else:
-                                    self.log(f"⚠️ 拦截到真实导入异常: '{early_msg}'，点击确定并永久跳过...")
+                                    self.log(f"⚠️ 拦截到真实异常: '{early_msg}'，点击确定并永久跳过...")
                                     self.driver.execute_script("arguments[0].click();", early_popups[0])
                                     self.simulate_human_delay(1.0, 1.5)
                                     skip_current_file = True
@@ -540,15 +576,23 @@ class TaxInvoiceScraperApp:
                         self.log("已点击查验，等待网页响应...")
 
                         # ================== 4. 侦听响应结果 ==================
+                        def _check_response_ready(d):
+                            # 1. 查验成功：打印按钮已显示
+                            if any(el.is_displayed() for el in d.find_elements(By.XPATH, '//*[@id="print-btn"]')):
+                                return True
+                            # 2. 通用弹窗已显示
+                            if any(el.is_displayed() for el in d.find_elements(By.XPATH, '//*[@id="popup_ok"]')):
+                                return True
+                            # 3. 顶部错误提示气泡已显示且包含文字（过滤掉隐藏的日历面板）
+                            for xp in ['/html/body/div[6]/div', '/html/body/div[7]/div', '/html/body/div[8]/div']:
+                                for el in d.find_elements(By.XPATH, xp):
+                                    if el.is_displayed() and any(
+                                            k in el.text for k in ["验证码", "失败", "不对", "错误", "频繁"]):
+                                        return True
+                            return False
+
                         try:
-                            # 扩大侦听范围，兼容 div[6], div[7], div[8] 各种可能的动态弹窗层级
-                            WebDriverWait(self.driver, 10).until(
-                                lambda d: d.find_elements(By.XPATH, '//*[@id="popup_ok"]') or \
-                                          d.find_elements(By.XPATH, '/html/body/div[6]/div') or \
-                                          d.find_elements(By.XPATH, '/html/body/div[7]/div') or \
-                                          d.find_elements(By.XPATH, '/html/body/div[8]/div') or \
-                                          d.find_elements(By.XPATH, '//*[@id="print-btn"]')
-                            )
+                            WebDriverWait(self.driver, 15).until(_check_response_ready)
                         except:
                             self.log("等待响应超时或未检测到明确状态，继续执行...")
 
@@ -602,53 +646,15 @@ class TaxInvoiceScraperApp:
                                     pass
                                 continue
                             else:
-                                self.log("检测到非验证码异常，正在刷新网页重新导入文件...")
+                                self.log("检测到非验证码异常，正在刷新网页重新填写表单...")
                                 self.driver.get("https://inv-veri.chinatax.gov.cn/fpcygzfw/national-invoice-check")
                                 self.simulate_human_delay(2.0, 4.0)
                                 try:
-                                    file_cy_btn = WebDriverWait(self.driver, 10).until(EC.element_to_be_clickable(
-                                        (By.XPATH, '/html/body/div[1]/div[2]/div/div[1]/div[1]/div[2]/button[2]')))
-                                    ActionChains(self.driver).move_to_element(file_cy_btn).pause(
-                                        random.uniform(0.5, 1.2)).click().perform()
-                                    self.simulate_human_delay(0.8, 1.5)
-                                    try:
-                                        file_input = self.driver.find_element(By.XPATH,
-                                                                              '/html/body/div[6]/div[2]/div/div/div[2]/div[1]/div/div/div[1]/div')
-                                        if file_input.tag_name != 'input':
-                                            file_input = file_input.find_element(By.XPATH, './/input[@type="file"]')
-                                    except:
-                                        file_input = self.driver.find_element(By.XPATH, '//input[@type="file"]')
-                                    file_input.send_keys(file_path)
-
-                                    self.log("重新输入文件路径，等待系统解析 (最长30秒)...")
-                                    try:
-                                        WebDriverWait(self.driver, 30, poll_frequency=0.2).until(
-                                            lambda d: any(
-                                                "成功" in p.text for p in (
-                                                        d.find_elements(By.XPATH, '/html/body/div[6]/div') +
-                                                        d.find_elements(By.XPATH, '/html/body/div[7]/div') +
-                                                        d.find_elements(By.XPATH, '/html/body/div[8]/div')
-                                                ) if p.is_displayed()
-                                            )
-                                        )
-                                        self.log("✅ 重新导入成功！准备点击确认...")
-                                        time.sleep(0.5)
-                                    except Exception:
-                                        self.log("❌ 重新导入超过30秒未响应，判断为导入失败，抛弃此次尝试...")
-                                        continue
-
-                                    import_btn = WebDriverWait(self.driver, 10).until(
-                                        lambda d: (d.find_elements(By.XPATH,
-                                                                   '/html/body/div[7]/div[2]/div/div/div[3]/div/button[2]/span') or
-                                                   d.find_elements(By.XPATH,
-                                                                   '/html/body/div[7]/div[2]/div/div/div[3]/div/button[2]') or
-                                                   d.find_elements(By.XPATH, '//button[span[contains(text(), "导入")]]'))
-                                    )
-                                    self.driver.execute_script("arguments[0].click();", import_btn[0])
-                                    self.log("重新导入点击完成，等待验证码生成...")
-                                    self.simulate_human_delay(2.0, 3.5)
+                                    self.fill_invoice_form(wait, invoice_no, invoice_date, total_amount)
+                                    self.log("重新填表完成，等待验证码生成...")
+                                    self.simulate_human_delay(1.5, 2.5)
                                 except Exception as e:
-                                    self.log(f"重新导入时发生错误: {e}")
+                                    self.log(f"重新填表时发生错误: {e}")
                                 continue
 
                         # ================== 5. 处理查验成功并打印 ==================
@@ -657,7 +663,6 @@ class TaxInvoiceScraperApp:
                             self.log("✅ 查验成功！已找到打印按钮，准备触发原生静默打印保存...")
                             self.simulate_human_delay(1.5, 2.5)
 
-                            # 接收保存结果，如果保存成功才 break
                             is_saved = self._execute_print_and_save(file_path, print_btns[0])
                             if is_saved:
                                 break
@@ -695,7 +700,6 @@ class TaxInvoiceScraperApp:
         finally:
             self.stop_task()
 
-    # 提取公共保存方法以复用代码
     def _execute_print_and_save(self, file_path, print_btn_element):
         files_before = set(os.listdir(self.res_dir))
         base_name = os.path.basename(file_path)
@@ -714,7 +718,6 @@ class TaxInvoiceScraperApp:
             """)
             self.log("等待发票组件(印章/底纹)渲染...")
             time.sleep(2.0)
-            # 这里是容易断连的地方，我们将其保护起来
             self.driver.execute_script("arguments[0].click();", print_btn_element)
         except Exception as e:
             self.log(f"⚠ 触发打印时断开连接(Chrome静默打印常见现象)，不影响后台下载，尝试继续侦听...")
